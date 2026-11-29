@@ -149,21 +149,22 @@ pub fn apply_paper_cutout(fb: &mut Framebuffer, zb: &ZBuffer, config: &PaperCuto
     let src_slice = &src[..len];
     let layers_read_slice = &layers_arr[..len];
 
+    let sky_layer = layers_count as i32 + 1;
+    let width_i = width as i32;
+    // Pixels whose shadow caster lies inside the frame: x - off_x in [0, width).
+    let x_lo = config.shadow_offset_x.clamp(0, width_i) as usize;
+    let x_hi = (width_i + config.shadow_offset_x).clamp(0, width_i) as usize;
+
     iter.for_each(|(y, row)| {
         let row_offset = y * width;
         let shadow_y = y as i32 - config.shadow_offset_y;
+        let layer_row = &layers_read_slice[row_offset..row_offset + width];
+        let src_row = &src_slice[row_offset..row_offset + width];
 
-        for (x, pixel) in row.iter_mut().enumerate() {
-            let idx = row_offset + x;
-            let current_layer = layers_read_slice[idx];
-
-            // Read the source color for this pixel
-            let mut color = src_slice[idx];
-
-            // Quantize the color to simulate flat paper
-            // We reduce the color depth to simulate construction paper limited palette
-            if current_layer != layers_count as i32 + 1 {
-                // if not infinity
+        // Quantize the color to simulate flat paper (skipped for empty sky).
+        let paint = |out: &mut u32, src: u32, layer: i32| {
+            let mut color = src;
+            if layer != sky_layer {
                 let r = ((color >> 16) & 0xFF) & 0xE0; // Keep top 3 bits
                 let g = ((color >> 8) & 0xFF) & 0xE0;
                 let b = (color & 0xFF) & 0xE0;
@@ -173,26 +174,39 @@ pub fn apply_paper_cutout(fb: &mut Framebuffer, zb: &ZBuffer, config: &PaperCuto
                 let b = b | (b >> 3);
                 color = 0xFF00_0000 | (r << 16) | (g << 8) | b;
             }
+            *out = color;
+        };
 
-            // Check if this pixel is in a shadow cast by a shallower layer
-            let shadow_x = x as i32 - config.shadow_offset_x;
-
-            if shadow_x >= 0 && shadow_x < width as i32 && shadow_y >= 0 && shadow_y < height as i32
-            {
-                let caster_idx = shadow_y as usize * width + shadow_x as usize;
-                let caster_layer = layers_read_slice[caster_idx];
-
-                // If the layer casting the shadow is shallower (closer to camera / lower index)
-                // than the current pixel's layer, apply shadow.
-                if caster_layer < current_layer {
-                    let r = ((color >> 16) & 0xFF) * shadow_mult_fixed / 256;
-                    let g = ((color >> 8) & 0xFF) * shadow_mult_fixed / 256;
-                    let b = (color & 0xFF) * shadow_mult_fixed / 256;
-                    color = 0xFF00_0000 | (r << 16) | (g << 8) | b;
-                }
+        if shadow_y < 0 || shadow_y >= height as i32 || x_lo >= x_hi {
+            for ((out, &src), &layer) in row.iter_mut().zip(src_row).zip(layer_row) {
+                paint(out, src, layer);
             }
+            return;
+        }
 
-            *pixel = color;
+        let caster_base = shadow_y as usize * width;
+        // Shadow x = x - off_x, so caster for pixel x is caster_row[x - off_x].
+        let caster_row = &layers_read_slice[caster_base..caster_base + width];
+
+        for x in 0..x_lo {
+            paint(&mut row[x], src_row[x], layer_row[x]);
+        }
+        for x in x_lo..x_hi {
+            let current_layer = layer_row[x];
+            paint(&mut row[x], src_row[x], current_layer);
+            // If the layer casting the shadow is shallower (closer to camera / lower
+            // index) than the current pixel's layer, apply shadow.
+            let caster_layer = caster_row[(x as i32 - config.shadow_offset_x) as usize];
+            if caster_layer < current_layer {
+                let color = row[x];
+                let r = ((color >> 16) & 0xFF) * shadow_mult_fixed / 256;
+                let g = ((color >> 8) & 0xFF) * shadow_mult_fixed / 256;
+                let b = (color & 0xFF) * shadow_mult_fixed / 256;
+                row[x] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            }
+        }
+        for x in x_hi..width {
+            paint(&mut row[x], src_row[x], layer_row[x]);
         }
     });
 
@@ -268,5 +282,85 @@ mod tests {
         fb.clear(0xFFFFFFFF);
         apply_paper_cutout(&mut fb, &zb, &config);
         assert_eq!(fb.get_pixel(10, 10).unwrap(), 0xFFFFFFFF);
+    }
+
+    /// Straightforward per-pixel reference used to check the row-split fast path.
+    fn reference(fb: &mut Framebuffer, zb: &ZBuffer, c: &PaperCutoutConfig) {
+        let (w, h) = (fb.width() as i32, fb.height() as i32);
+        let d = zb.as_slice();
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for &z in d.iter().filter(|z| **z != f32::INFINITY) {
+            lo = lo.min(z);
+            hi = hi.max(z);
+        }
+        let inv = 1.0 / (hi - lo).max(0.0001);
+        let n = c.layers.max(1) as f32;
+        let layer = |i: usize| {
+            if d[i] == f32::INFINITY {
+                n as i32 + 1
+            } else {
+                ((d[i] - lo) * inv * n) as i32
+            }
+        };
+        let m = ((1.0 - c.shadow_opacity.clamp(0.0, 1.0)) * 256.0) as u32;
+        let src = fb.as_slice().to_vec();
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                let mut col = src[i];
+                if layer(i) != n as i32 + 1 {
+                    let q = |v: u32| (v & 0xE0) | ((v & 0xE0) >> 3);
+                    col = 0xFF00_0000
+                        | (q((col >> 16) & 0xFF) << 16)
+                        | (q((col >> 8) & 0xFF) << 8)
+                        | q(col & 0xFF);
+                }
+                let (sx, sy) = (x - c.shadow_offset_x, y - c.shadow_offset_y);
+                if sx >= 0
+                    && sx < w
+                    && sy >= 0
+                    && sy < h
+                    && layer((sy * w + sx) as usize) < layer(i)
+                {
+                    let k = |v: u32| (v & 0xFF) * m / 256;
+                    col = 0xFF00_0000 | (k(col >> 16) << 16) | (k(col >> 8) << 8) | k(col);
+                }
+                fb.as_mut_slice()[i] = col;
+            }
+        }
+    }
+
+    #[test]
+    fn test_paper_cutout_matches_reference_for_all_offsets() {
+        let (w, h) = (23u32, 17u32);
+        let mut zb = ZBuffer::new(w, h).unwrap();
+        let mut base = Framebuffer::new(w, h).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                base.as_mut_slice()[i] = 0xFF00_0000 | (x * 11) << 16 | (y * 13) << 8 | (x * y);
+                if (x + y) % 5 != 0 {
+                    zb.as_mut_slice()[i] = ((x * 3 + y * 7) % 11) as f32;
+                }
+            }
+        }
+        for ox in [-30, -5, -1, 0, 1, 7, 22, 23, 40] {
+            for oy in [-20, -3, 0, 2, 16, 17, 30] {
+                let cfg = PaperCutoutConfig {
+                    layers: 4,
+                    shadow_offset_x: ox,
+                    shadow_offset_y: oy,
+                    shadow_opacity: 0.6,
+                    outline_color: 0,
+                };
+                let mut a = Framebuffer::new(w, h).unwrap();
+                let mut b = Framebuffer::new(w, h).unwrap();
+                a.as_mut_slice().copy_from_slice(base.as_slice());
+                b.as_mut_slice().copy_from_slice(base.as_slice());
+                apply_paper_cutout(&mut a, &zb, &cfg);
+                reference(&mut b, &zb, &cfg);
+                assert_eq!(a.as_slice(), b.as_slice(), "offset ({ox},{oy})");
+            }
+        }
     }
 }
