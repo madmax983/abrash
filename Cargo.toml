@@ -1018,3 +1018,8 @@ required-features = ["nova"]
 name = "bolt_paper_cutout_profile"
 path = "examples/bolt_paper_cutout_profile.rs"
 required-features = ["nova"]
+
+[[example]]
+name = "bolt_kuwahara_profile"
+path = "examples/bolt_kuwahara_profile.rs"
+required-features = ["nova"]
