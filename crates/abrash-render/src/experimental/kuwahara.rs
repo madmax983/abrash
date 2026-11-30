@@ -30,52 +30,29 @@ thread_local! {
 /// `table[(y1+1)*stride + (x1+1)] - table[y0*stride + (x1+1)]
 ///     - table[(y1+1)*stride + x0] + table[y0*stride + x0]`.
 struct SatTables {
-    sum_r: Vec<u64>,
-    sum_g: Vec<u64>,
-    sum_b: Vec<u64>,
-    sum_r2: Vec<u64>,
-    sum_g2: Vec<u64>,
-    sum_b2: Vec<u64>,
+    /// Interleaved `[sum_r, sum_g, sum_b, sum_r2, sum_g2, sum_b2]` per cell, so
+    /// one rectangle query touches 4 cache lines / 4 bounds checks, not 24.
+    data: Vec<[u64; 6]>,
 }
 
 impl SatTables {
     const fn new() -> Self {
-        Self {
-            sum_r: Vec::new(),
-            sum_g: Vec::new(),
-            sum_b: Vec::new(),
-            sum_r2: Vec::new(),
-            sum_g2: Vec::new(),
-            sum_b2: Vec::new(),
-        }
+        Self { data: Vec::new() }
     }
 
-    const fn tables_mut(&mut self) -> [&mut Vec<u64>; 6] {
-        [
-            &mut self.sum_r,
-            &mut self.sum_g,
-            &mut self.sum_b,
-            &mut self.sum_r2,
-            &mut self.sum_g2,
-            &mut self.sum_b2,
-        ]
-    }
-
-    /// Ensures every table is at least `len` elements long, and zeroes the guard
-    /// row (index `0..stride`) and guard column (index `y * stride` for each
-    /// row) so stale data from a previous, differently-shaped call can never
+    /// Ensures the table is at least `(width+1)*(height+1)` long, and zeroes the
+    /// guard row (index `0..stride`) and guard column (index `y * stride` for
+    /// each row) so stale data from a previous, differently-shaped call can never
     /// leak into a rectangle-sum lookup.
     fn reset(&mut self, width: usize, height: usize) {
         let stride = width + 1;
         let len = stride * (height + 1);
-        for table in self.tables_mut() {
-            if table.len() < len {
-                table.resize(len, 0);
-            }
-            table[..stride].fill(0);
-            for y in 0..=height {
-                table[y * stride] = 0;
-            }
+        if self.data.len() < len {
+            self.data.resize(len, [0; 6]);
+        }
+        self.data[..stride].fill([0; 6]);
+        for y in 0..=height {
+            self.data[y * stride] = [0; 6];
         }
     }
 }
@@ -87,52 +64,49 @@ fn build_summed_area_tables(src: &[u32], width: usize, height: usize, sat: &mut 
     let stride = width + 1;
 
     for y in 0..height {
-        let mut running_r = 0u64;
-        let mut running_g = 0u64;
-        let mut running_b = 0u64;
-        let mut running_r2 = 0u64;
-        let mut running_g2 = 0u64;
-        let mut running_b2 = 0u64;
-
-        let src_row = y * width;
-        let row_above = y * stride;
-        let row_cur = (y + 1) * stride;
-
-        for x in 0..width {
-            let pixel = src[src_row + x];
+        let mut running = [0u64; 6];
+        let src_row = &src[y * width..(y + 1) * width];
+        let (above, cur) = sat.data[y * stride..(y + 2) * stride].split_at_mut(stride);
+        for (x, &pixel) in src_row.iter().enumerate() {
             let r = u64::from((pixel >> 16) & 0xFF);
             let g = u64::from((pixel >> 8) & 0xFF);
             let b = u64::from(pixel & 0xFF);
-
-            running_r += r;
-            running_g += g;
-            running_b += b;
-            running_r2 += r * r;
-            running_g2 += g * g;
-            running_b2 += b * b;
-
-            let idx = row_cur + x + 1;
-            let idx_above = row_above + x + 1;
-            sat.sum_r[idx] = sat.sum_r[idx_above] + running_r;
-            sat.sum_g[idx] = sat.sum_g[idx_above] + running_g;
-            sat.sum_b[idx] = sat.sum_b[idx_above] + running_b;
-            sat.sum_r2[idx] = sat.sum_r2[idx_above] + running_r2;
-            sat.sum_g2[idx] = sat.sum_g2[idx_above] + running_g2;
-            sat.sum_b2[idx] = sat.sum_b2[idx_above] + running_b2;
+            running[0] += r;
+            running[1] += g;
+            running[2] += b;
+            running[3] += r * r;
+            running[4] += g * g;
+            running[5] += b * b;
+            let up = above[x + 1];
+            let out = &mut cur[x + 1];
+            for k in 0..6 {
+                out[k] = up[k] + running[k];
+            }
         }
     }
 }
 
-/// Inclusive rectangle sum `[x0..=x1] x [y0..=y1]` from a summed-area table.
+/// Inclusive rectangle sums `[x0..=x1] x [y0..=y1]` of all 6 tables.
 #[inline]
-fn rect_sum(table: &[u64], stride: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> u64 {
-    // Grouped as (bottom-right + top-left) - (top-right + bottom-left) rather
-    // than the textbook left-to-right `A - B - C + D`: both groups are pure
-    // additions, so the final subtraction is the only one performed, and it
-    // can never underflow (the true rectangle sum is always >= 0), unlike an
-    // intermediate `A - B - C` which can dip negative before `+ D` corrects it.
-    (table[(y1 + 1) * stride + (x1 + 1)] + table[y0 * stride + x0])
-        - (table[y0 * stride + (x1 + 1)] + table[(y1 + 1) * stride + x0])
+fn rect_sums(
+    table: &[[u64; 6]],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+) -> [u64; 6] {
+    // Grouped as (bottom-right + top-left) - (top-right + bottom-left): the
+    // final subtraction can never underflow (true sums are >= 0).
+    let br = table[(y1 + 1) * stride + (x1 + 1)];
+    let tl = table[y0 * stride + x0];
+    let tr = table[y0 * stride + (x1 + 1)];
+    let bl = table[(y1 + 1) * stride + x0];
+    let mut out = [0u64; 6];
+    for k in 0..6 {
+        out[k] = (br[k] + tl[k]) - (tr[k] + bl[k]);
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -163,12 +137,8 @@ fn process_kuwahara_region(
     let count = ((px_end - px_start + 1) * (py_end - py_start + 1)) as u32;
 
     if count > 0 {
-        let sum_r = rect_sum(&sat.sum_r, stride, px_start, py_start, px_end, py_end) as u32;
-        let sum_g = rect_sum(&sat.sum_g, stride, px_start, py_start, px_end, py_end) as u32;
-        let sum_b = rect_sum(&sat.sum_b, stride, px_start, py_start, px_end, py_end) as u32;
-        let sum_r2 = rect_sum(&sat.sum_r2, stride, px_start, py_start, px_end, py_end) as u32;
-        let sum_g2 = rect_sum(&sat.sum_g2, stride, px_start, py_start, px_end, py_end) as u32;
-        let sum_b2 = rect_sum(&sat.sum_b2, stride, px_start, py_start, px_end, py_end) as u32;
+        let [sum_r, sum_g, sum_b, sum_r2, sum_g2, sum_b2] =
+            rect_sums(&sat.data, stride, px_start, py_start, px_end, py_end).map(|v| v as u32);
 
         let count_u64 = u64::from(count);
         let sum_r_sq = u64::from(sum_r) * u64::from(sum_r);
@@ -257,7 +227,7 @@ pub fn apply_kuwahara(fb: &mut Framebuffer, radius: i32) {
 
                             for &(dx_start, dx_end, dy_start, dy_end) in &regions {
                                 process_kuwahara_region(
-                                    &sat,
+                                    sat,
                                     stride,
                                     width,
                                     height,
@@ -307,7 +277,7 @@ pub fn apply_kuwahara(fb: &mut Framebuffer, radius: i32) {
 
                             for &(dx_start, dx_end, dy_start, dy_end) in &regions {
                                 process_kuwahara_region(
-                                    &sat,
+                                    sat,
                                     stride,
                                     width,
                                     height,
