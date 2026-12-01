@@ -108,25 +108,54 @@ pub fn apply_god_rays(fb: &mut Framebuffer, config: &GodRaysConfig) {
                 let mut accum_g = ((base_color >> 8) & 0xFF) * 65536;
                 let mut accum_b = (base_color & 0xFF) * 65536;
 
-                for &weight in weights_slice {
-                    current_x -= step_x;
-                    current_y -= step_y;
+                // Sample positions are monotonic in the sample index, so if the
+                // first and last samples are inside the framebuffer, every sample
+                // is and the per-sample bounds test can be skipped.
+                let n = weights_slice.len() as i32;
+                let first_x = current_x - step_x;
+                let first_y = current_y - step_y;
+                let last_x = current_x.wrapping_sub(step_x.wrapping_mul(n));
+                let last_y = current_y.wrapping_sub(step_y.wrapping_mul(n));
+                let in_bounds = |x: i32, y: i32| {
+                    ((x >> 16) as u32) < width_i32 as u32 && ((y >> 16) as u32) < height_i32 as u32
+                };
+                let all_inside = step_x.checked_mul(n).is_some()
+                    && step_y.checked_mul(n).is_some()
+                    && in_bounds(first_x, first_y)
+                    && in_bounds(last_x, last_y);
 
-                    let px = current_x >> 16;
-                    let py = current_y >> 16;
+                if all_inside {
+                    for &weight in weights_slice {
+                        current_x -= step_x;
+                        current_y -= step_y;
+                        let idx = (current_y >> 16) as usize * width + (current_x >> 16) as usize;
+                        let sample_color = original_pixels_slice[idx];
+                        accum_r += ((sample_color >> 16) & 0xFF) * weight;
+                        accum_g += ((sample_color >> 8) & 0xFF) * weight;
+                        accum_b += (sample_color & 0xFF) * weight;
+                    }
+                } else {
+                    for &weight in weights_slice {
+                        current_x -= step_x;
+                        current_y -= step_y;
 
-                    // Casting to u32 handles negative values correctly
-                    // as they wrap around to a huge positive number.
-                    if (px as u32) < (width_i32 as u32) && (py as u32) < (height_i32 as u32) {
-                        let sample_color = original_pixels_slice[py as usize * width + px as usize];
+                        let px = current_x >> 16;
+                        let py = current_y >> 16;
 
-                        let sample_r = (sample_color >> 16) & 0xFF;
-                        let sample_g = (sample_color >> 8) & 0xFF;
-                        let sample_b = sample_color & 0xFF;
+                        // Casting to u32 handles negative values correctly
+                        // as they wrap around to a huge positive number.
+                        if (px as u32) < (width_i32 as u32) && (py as u32) < (height_i32 as u32) {
+                            let sample_color =
+                                original_pixels_slice[py as usize * width + px as usize];
 
-                        accum_r += sample_r * weight;
-                        accum_g += sample_g * weight;
-                        accum_b += sample_b * weight;
+                            let sample_r = (sample_color >> 16) & 0xFF;
+                            let sample_g = (sample_color >> 8) & 0xFF;
+                            let sample_b = sample_color & 0xFF;
+
+                            accum_r += sample_r * weight;
+                            accum_g += sample_g * weight;
+                            accum_b += sample_b * weight;
+                        }
                     }
                 }
 
