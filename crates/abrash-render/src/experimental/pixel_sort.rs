@@ -96,6 +96,7 @@ pub fn apply_pixel_sort(fb: &mut Framebuffer, config: &PixelSortConfig) {
                     }
 
                     let col_slice = &mut col_buffer[..height];
+                    let mut scratch = Vec::new();
 
                     // Accessing the SendPtr instead of the raw pointer allows it to cross the boundary
                     // and then we extract the inner raw pointer.
@@ -109,7 +110,7 @@ pub fn apply_pixel_sort(fb: &mut Framebuffer, config: &PixelSortConfig) {
                     }
 
                     // Sort segments in column
-                    sort_segments(col_slice, lum_threshold, config.reverse);
+                    sort_segments(col_slice, lum_threshold, config.reverse, &mut scratch);
 
                     // Put column back
                     for (y, item) in col_slice.iter().enumerate() {
@@ -122,9 +123,11 @@ pub fn apply_pixel_sort(fb: &mut Framebuffer, config: &PixelSortConfig) {
         } else {
             // Horizontal sorting
             // We can operate directly on contiguous chunks (rows)
-            pixels.par_chunks_exact_mut(width).for_each(|row| {
-                sort_segments(row, lum_threshold, config.reverse);
-            });
+            pixels
+                .par_chunks_exact_mut(width)
+                .for_each_init(Vec::new, |scratch, row| {
+                    sort_segments(row, lum_threshold, config.reverse, scratch);
+                });
         }
     }
 
@@ -136,6 +139,7 @@ pub fn apply_pixel_sort(fb: &mut Framebuffer, config: &PixelSortConfig) {
             // Doing this in-place with strided access is tricky in Rust,
             // so we'll use a temporary buffer for each column.
             let mut col_buffer = vec![0u32; height];
+            let mut scratch = Vec::new();
 
             for x in 0..width {
                 // Extract column
@@ -144,7 +148,7 @@ pub fn apply_pixel_sort(fb: &mut Framebuffer, config: &PixelSortConfig) {
                 }
 
                 // Sort segments in column
-                sort_segments(&mut col_buffer, lum_threshold, config.reverse);
+                sort_segments(&mut col_buffer, lum_threshold, config.reverse, &mut scratch);
 
                 // Put column back
                 for (y, col_pixel) in col_buffer.iter().enumerate().take(height) {
@@ -154,15 +158,51 @@ pub fn apply_pixel_sort(fb: &mut Framebuffer, config: &PixelSortConfig) {
         } else {
             // Horizontal sorting
             // We can operate directly on contiguous chunks (rows)
+            let mut scratch = Vec::new();
             pixels.chunks_exact_mut(width).for_each(|row| {
-                sort_segments(row, lum_threshold, config.reverse);
+                sort_segments(row, lum_threshold, config.reverse, &mut scratch);
             });
         }
     }
 }
 
+/// Segments at least this long use a counting sort (256 buckets) instead of a
+/// comparison sort.
+const COUNTING_SORT_MIN: usize = 64;
+
+/// Sorts `segment` by luminance with a single luminance evaluation per pixel.
+/// Equal-luminance pixels keep their input order (the comparison sort left
+/// that order unspecified).
+fn counting_sort_by_luminance(segment: &mut [u32], reverse: bool, scratch: &mut Vec<u32>) {
+    let mut counts = [0u32; 256];
+    for &p in segment.iter() {
+        counts[pixel_luminance(p) as usize] += 1;
+    }
+    let mut offsets = [0u32; 256];
+    let mut sum = 0u32;
+    if reverse {
+        for l in (0..256).rev() {
+            offsets[l] = sum;
+            sum += counts[l];
+        }
+    } else {
+        for l in 0..256 {
+            offsets[l] = sum;
+            sum += counts[l];
+        }
+    }
+    scratch.clear();
+    scratch.resize(segment.len(), 0);
+    for &p in segment.iter() {
+        let o = &mut offsets[pixel_luminance(p) as usize];
+        scratch[*o as usize] = p;
+        *o += 1;
+    }
+    segment.copy_from_slice(scratch);
+}
+
 /// Sorts segments of pixels in a 1D slice based on luminance.
-fn sort_segments(slice: &mut [u32], threshold: u8, reverse: bool) {
+fn sort_segments(slice: &mut [u32], threshold: u8, reverse: bool, scratch: &mut Vec<u32>) {
     let mut start = 0;
     let len = slice.len();
 
@@ -184,7 +224,9 @@ fn sort_segments(slice: &mut [u32], threshold: u8, reverse: bool) {
 
         // Sort the segment
         let segment = &mut slice[start..end];
-        if reverse {
+        if segment.len() >= COUNTING_SORT_MIN {
+            counting_sort_by_luminance(segment, reverse, scratch);
+        } else if reverse {
             segment.sort_unstable_by_key(|&p| std::cmp::Reverse(pixel_luminance(p)));
         } else {
             segment.sort_unstable_by_key(|&p| pixel_luminance(p));
@@ -197,6 +239,29 @@ fn sort_segments(slice: &mut [u32], threshold: u8, reverse: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counting_sort_matches_comparison_sort_luminance_order() {
+        let mut seed = 0x9E37_79B9u32;
+        let src: Vec<u32> = (0..500)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                0xFF00_0000 | (seed >> 8)
+            })
+            .collect();
+        for reverse in [false, true] {
+            let mut expected = src.clone();
+            if reverse {
+                expected.sort_by_key(|&p| std::cmp::Reverse(pixel_luminance(p)));
+            } else {
+                expected.sort_by_key(|&p| pixel_luminance(p));
+            }
+            let mut got = src.clone();
+            counting_sort_by_luminance(&mut got, reverse, &mut Vec::new());
+            // Counting sort is stable, so it must equal a stable comparison sort exactly.
+            assert_eq!(got, expected);
+        }
+    }
 
     #[test]
     fn test_apply_pixel_sort_horizontal() {
