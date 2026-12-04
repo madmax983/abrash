@@ -43,6 +43,61 @@ pub fn apply_hex_mosaic(fb: &mut Framebuffer, cell_size: f32, border_size: f32, 
     let grid_h = sqrt3 * r;
 
     let inradius = r * sqrt3 * 0.5;
+    let edge_limit = inradius - border_size;
+    let hex_slope = sqrt3 * 0.5;
+
+    // ⚡ Bolt: Everything that depends only on `x` (or only on `y`) for each of the
+    // two interleaved hex grids is computed once per frame instead of once per
+    // pixel: the divisions, the cell-centre lookup, the squared offsets and the
+    // scaled |dx|. The per-pixel work becomes two adds, a compare and a select.
+    // Each expression is the same float operation sequence as before, so the
+    // output is bit-identical.
+    let cols: Vec<[Axis; 2]> = (0..width)
+        .map(|x| {
+            let px = x as f32;
+            let g1 = (px / grid_w + 0.5) as i32 as f32;
+            let c1 = g1 * grid_w;
+            let g2 = ((px - 1.5 * r) / grid_w + 0.5) as i32 as f32;
+            let c2 = g2 * grid_w + 1.5 * r;
+            [
+                Axis::new(px - c1, c1, width, hex_slope),
+                Axis::new(px - c2, c2, width, hex_slope),
+            ]
+        })
+        .collect();
+    let rows: Vec<[Axis; 2]> = (0..height)
+        .map(|y| {
+            let py = y as f32;
+            let g1 = (py / grid_h + 0.5) as i32 as f32;
+            let c1 = g1 * grid_h;
+            let g2 = ((py - 0.5 * grid_h) / grid_h + 0.5) as i32 as f32;
+            let c2 = g2 * grid_h + 0.5 * grid_h;
+            [
+                Axis::new(py - c1, c1, height, 0.5),
+                Axis::new(py - c2, c2, height, 0.5),
+            ]
+        })
+        .collect();
+
+    let render_row = |y: usize, row: &mut [u32]| {
+        let [ry1, ry2] = &rows[y];
+        for (out, [cx1, cx2]) in row.iter_mut().zip(&cols) {
+            let dist1_sq = cx1.sq + ry1.sq;
+            let dist2_sq = cx2.sq + ry2.sq;
+            let (cx, ry) = if dist1_sq < dist2_sq {
+                (cx1, ry1)
+            } else {
+                (cx2, ry2)
+            };
+            // Distance to nearest hexagon edge
+            let hex_dist = ry.abs.max(cx.scaled_abs + ry.scaled_abs);
+            *out = if hex_dist > edge_limit {
+                border_color
+            } else {
+                src_pixels[ry.idx * width + cx.idx]
+            };
+        }
+    };
 
     #[cfg(feature = "parallel")]
     {
@@ -50,109 +105,35 @@ pub fn apply_hex_mosaic(fb: &mut Framebuffer, cell_size: f32, border_size: f32, 
         pixels
             .par_chunks_mut(width)
             .enumerate()
-            .for_each(|(y, row)| {
-                let py = y as f32;
-                for x in 0..width {
-                    let px = x as f32;
-
-                    // Grid 1
-                    // ⚡ Bolt: Replace f32::round() with fast integer casting
-                    let grid_x1 = (px / grid_w + 0.5) as i32 as f32;
-                    let grid_y1 = (py / grid_h + 0.5) as i32 as f32;
-                    let cx1 = grid_x1 * grid_w;
-                    let cy1 = grid_y1 * grid_h;
-
-                    // Grid 2
-                    let grid_x2 = ((px - 1.5 * r) / grid_w + 0.5) as i32 as f32;
-                    let grid_y2 = ((py - 0.5 * grid_h) / grid_h + 0.5) as i32 as f32;
-                    let cx2 = grid_x2 * grid_w + 1.5 * r;
-                    let cy2 = grid_y2 * grid_h + 0.5 * grid_h;
-
-                    let dx1 = px - cx1;
-                    let dy1 = py - cy1;
-                    let dist1_sq = dx1 * dx1 + dy1 * dy1;
-
-                    let dx2 = px - cx2;
-                    let dy2 = py - cy2;
-                    let dist2_sq = dx2 * dx2 + dy2 * dy2;
-
-                    let (cx, cy, dx, dy) = if dist1_sq < dist2_sq {
-                        (cx1, cy1, dx1, dy1)
-                    } else {
-                        (cx2, cy2, dx2, dy2)
-                    };
-
-                    let center_x = (cx + 0.5) as i32 as usize;
-                    let center_x = center_x.clamp(0, width - 1);
-                    let center_y = (cy + 0.5) as i32 as usize;
-                    let center_y = center_y.clamp(0, height - 1);
-
-                    let abs_dx = dx.abs();
-                    let abs_dy = dy.abs();
-
-                    // Distance to nearest hexagon edge
-                    let hex_dist = abs_dy.max(abs_dx * (sqrt3 * 0.5) + abs_dy * 0.5);
-
-                    if hex_dist > inradius - border_size {
-                        row[x] = border_color;
-                    } else {
-                        row[x] = src_pixels[center_y * width + center_x];
-                    }
-                }
-            });
+            .for_each(|(y, row)| render_row(y, row));
     }
 
     #[cfg(not(feature = "parallel"))]
     {
-        for y in 0..height {
-            let py = y as f32;
-            for x in 0..width {
-                let px = x as f32;
+        for (y, row) in pixels.chunks_mut(width).enumerate() {
+            render_row(y, row);
+        }
+    }
+}
 
-                // Grid 1
-                // ⚡ Bolt: Replace f32::round() with fast integer casting
-                let grid_x1 = (px / grid_w + 0.5) as i32 as f32;
-                let grid_y1 = (py / grid_h + 0.5) as i32 as f32;
-                let cx1 = grid_x1 * grid_w;
-                let cy1 = grid_y1 * grid_h;
+/// Per-axis terms for one hex grid: squared offset to the nearest cell centre,
+/// |offset| (raw and scaled) and the clamped centre pixel index.
+struct Axis {
+    sq: f32,
+    abs: f32,
+    scaled_abs: f32,
+    idx: usize,
+}
 
-                // Grid 2
-                let grid_x2 = ((px - 1.5 * r) / grid_w + 0.5) as i32 as f32;
-                let grid_y2 = ((py - 0.5 * grid_h) / grid_h + 0.5) as i32 as f32;
-                let cx2 = grid_x2 * grid_w + 1.5 * r;
-                let cy2 = grid_y2 * grid_h + 0.5 * grid_h;
-
-                let dx1 = px - cx1;
-                let dy1 = py - cy1;
-                let dist1_sq = dx1 * dx1 + dy1 * dy1;
-
-                let dx2 = px - cx2;
-                let dy2 = py - cy2;
-                let dist2_sq = dx2 * dx2 + dy2 * dy2;
-
-                let (cx, cy, dx, dy) = if dist1_sq < dist2_sq {
-                    (cx1, cy1, dx1, dy1)
-                } else {
-                    (cx2, cy2, dx2, dy2)
-                };
-
-                let center_x = (cx + 0.5) as i32 as usize;
-                let center_x = center_x.clamp(0, width - 1);
-                let center_y = (cy + 0.5) as i32 as usize;
-                let center_y = center_y.clamp(0, height - 1);
-
-                let abs_dx = dx.abs();
-                let abs_dy = dy.abs();
-
-                // Distance to nearest hexagon edge
-                let hex_dist = abs_dy.max(abs_dx * (sqrt3 * 0.5) + abs_dy * 0.5);
-
-                if hex_dist > inradius - border_size {
-                    pixels[y * width + x] = border_color;
-                } else {
-                    pixels[y * width + x] = src_pixels[center_y * width + center_x];
-                }
-            }
+impl Axis {
+    fn new(d: f32, center: f32, len: usize, scale: f32) -> Self {
+        let idx = ((center + 0.5) as i32 as usize).clamp(0, len - 1);
+        let abs = d.abs();
+        Self {
+            sq: d * d,
+            abs,
+            scaled_abs: abs * scale,
+            idx,
         }
     }
 }
