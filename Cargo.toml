@@ -1023,3 +1023,8 @@ required-features = ["nova"]
 name = "bolt_kuwahara_profile"
 path = "examples/bolt_kuwahara_profile.rs"
 required-features = ["nova"]
+
+[[example]]
+name = "bolt_hex_mosaic_profile"
+path = "examples/bolt_hex_mosaic_profile.rs"
+required-features = ["nova"]
