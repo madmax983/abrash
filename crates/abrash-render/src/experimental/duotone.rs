@@ -57,6 +57,17 @@ pub fn apply_duotone(fb: &mut Framebuffer, color1: u32, color2: u32) {
     let g2 = (color2 >> 8) & 0xFF;
     let b2 = color2 & 0xFF;
 
+    // The output depends only on luminance (0..=255), so tabulate the 256 possible
+    // blended colours once instead of doing three signed divisions per pixel.
+    let mut lut = [0u32; 256];
+    for (lum, entry) in lut.iter_mut().enumerate() {
+        let lum = lum as i32;
+        let out_r = (r1 as i32 + (r2 as i32 - r1 as i32) * lum / 255) as u32;
+        let out_g = (g1 as i32 + (g2 as i32 - g1 as i32) * lum / 255) as u32;
+        let out_b = (b1 as i32 + (b2 as i32 - b1 as i32) * lum / 255) as u32;
+        *entry = (out_r << 16) | (out_g << 8) | out_b;
+    }
+
     for row in pixels.chunks_exact_mut(width).take(height) {
         for pixel in row.iter_mut() {
             let color = *pixel;
@@ -65,14 +76,10 @@ pub fn apply_duotone(fb: &mut Framebuffer, color1: u32, color2: u32) {
             let g = (color >> 8) & 0xFF;
             let b = color & 0xFF;
 
-            // Simple relative luminance
+            // Simple relative luminance (at most 255)
             let lum = (r * 299 + g * 587 + b * 114) / 1000;
 
-            let out_r = (r1 as i32 + (r2 as i32 - r1 as i32) * (lum as i32) / 255) as u32;
-            let out_g = (g1 as i32 + (g2 as i32 - g1 as i32) * (lum as i32) / 255) as u32;
-            let out_b = (b1 as i32 + (b2 as i32 - b1 as i32) * (lum as i32) / 255) as u32;
-
-            *pixel = (color & 0xFF00_0000) | (out_r << 16) | (out_g << 8) | out_b;
+            *pixel = (color & 0xFF00_0000) | lut[lum as usize & 0xFF];
         }
     }
 }
