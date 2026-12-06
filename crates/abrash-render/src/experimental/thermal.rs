@@ -49,24 +49,72 @@ pub fn apply_thermal(fb: &mut Framebuffer, config: &ThermalConfig) {
     // Fixed-point intensity (0..256)
     let intensity_fixed = (intensity * 256.0) as u32;
 
+    // ⚡ Bolt: the palette colour depends only on the 8-bit luminance, so tabulate
+    // it (already scaled by the blend weight) once per call instead of
+    // re-deriving it with a range match and divisions for every pixel.
+    let mut table = [[0u32; 3]; 256];
+    for (lum, entry) in table.iter_mut().enumerate() {
+        let (r, g, b) = palette(lum as u8);
+        *entry = [
+            r * intensity_fixed,
+            g * intensity_fixed,
+            b * intensity_fixed,
+        ];
+    }
+
     #[cfg(feature = "parallel")]
     {
         pixels.par_iter_mut().for_each(|pixel| {
-            process_pixel(pixel, intensity_fixed, invert);
+            process_pixel(pixel, intensity_fixed, invert, &table);
         });
     }
 
     #[cfg(not(feature = "parallel"))]
     {
         for pixel in pixels.iter_mut() {
-            process_pixel(pixel, intensity_fixed, invert);
+            process_pixel(pixel, intensity_fixed, invert, &table);
+        }
+    }
+}
+
+/// Thermal palette colour for an 8-bit luminance.
+// 0..51: Black -> Blue (0, 0, 0) -> (0, 0, 255)
+// 51..102: Blue -> Purple (0, 0, 255) -> (128, 0, 128)
+// 102..153: Purple -> Red (128, 0, 128) -> (255, 0, 0)
+// 153..204: Red -> Yellow (255, 0, 0) -> (255, 255, 0)
+// 204..255: Yellow -> White (255, 255, 0) -> (255, 255, 255)
+const fn palette(lum: u8) -> (u32, u32, u32) {
+    match lum {
+        0..=50 => {
+            let t = lum as u32;
+            (0, 0, (t * 255) / 51)
+        }
+        51..=101 => {
+            let t = (lum - 51) as u32;
+            ((t * 128) / 51, 0, 255 - ((t * 127) / 51))
+        }
+        102..=152 => {
+            let t = (lum - 102) as u32;
+            (128 + ((t * 127) / 51), 0, 128 - ((t * 128) / 51))
+        }
+        153..=203 => {
+            let t = (lum - 153) as u32;
+            (255, (t * 255) / 51, 0)
+        }
+        _ => {
+            let t = (lum - 204) as u32;
+            (255, 255, (t * 255) / 51)
         }
     }
 }
 
 #[inline(always)]
-#[allow(clippy::cast_lossless)]
-const fn process_pixel(pixel: &mut u32, intensity_fixed: u32, invert: bool) {
+const fn process_pixel(
+    pixel: &mut u32,
+    intensity_fixed: u32,
+    invert: bool,
+    table: &[[u32; 3]; 256],
+) {
     let p = *pixel;
     let mut lum = pixel_luminance(p);
 
@@ -74,52 +122,17 @@ const fn process_pixel(pixel: &mut u32, intensity_fixed: u32, invert: bool) {
         lum = 255 - lum;
     }
 
-    // Thermal Color Palette Mapping
-    // 0..51: Black -> Blue (0, 0, 0) -> (0, 0, 255)
-    // 51..102: Blue -> Purple (0, 0, 255) -> (128, 0, 128)
-    // 102..153: Purple -> Red (128, 0, 128) -> (255, 0, 0)
-    // 153..204: Red -> Yellow (255, 0, 0) -> (255, 255, 0)
-    // 204..255: Yellow -> White (255, 255, 0) -> (255, 255, 255)
-
-    let (r, g, b) = match lum {
-        0..=50 => {
-            let t = lum as u32;
-            let b = (t * 255) / 51;
-            (0, 0, b)
-        }
-        51..=101 => {
-            let t = (lum - 51) as u32;
-            let r = (t * 128) / 51;
-            let b = 255 - ((t * 127) / 51);
-            (r, 0, b)
-        }
-        102..=152 => {
-            let t = (lum - 102) as u32;
-            let r = 128 + ((t * 127) / 51);
-            let b = 128 - ((t * 128) / 51);
-            (r, 0, b)
-        }
-        153..=203 => {
-            let t = (lum - 153) as u32;
-            let g = (t * 255) / 51;
-            (255, g, 0)
-        }
-        _ => {
-            let t = (lum - 204) as u32;
-            let b = (t * 255) / 51;
-            (255, 255, b)
-        }
-    };
-
-    // Blend original pixel with thermal pixel based on intensity
+    // Blend original pixel with the pre-weighted thermal colour.
+    let [tr, tg, tb] = table[lum as usize];
+    let inv = 256 - intensity_fixed;
     let orig_a = p & 0xFF00_0000;
     let orig_r = (p >> 16) & 0xFF;
     let orig_g = (p >> 8) & 0xFF;
     let orig_b = p & 0xFF;
 
-    let final_r = (orig_r * (256 - intensity_fixed) + r * intensity_fixed) >> 8;
-    let final_g = (orig_g * (256 - intensity_fixed) + g * intensity_fixed) >> 8;
-    let final_b = (orig_b * (256 - intensity_fixed) + b * intensity_fixed) >> 8;
+    let final_r = (orig_r * inv + tr) >> 8;
+    let final_g = (orig_g * inv + tg) >> 8;
+    let final_b = (orig_b * inv + tb) >> 8;
 
     *pixel = orig_a | (final_r << 16) | (final_g << 8) | final_b;
 }
