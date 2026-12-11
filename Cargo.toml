@@ -1038,3 +1038,8 @@ required-features = ["nova"]
 name = "bolt_sharpen_profile"
 path = "examples/bolt_sharpen_profile.rs"
 required-features = ["nova"]
+
+[[example]]
+name = "bolt_posterize_profile"
+path = "examples/bolt_posterize_profile.rs"
+required-features = ["nova"]
