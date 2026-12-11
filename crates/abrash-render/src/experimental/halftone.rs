@@ -25,6 +25,15 @@ pub fn apply_halftone(fb: &mut Framebuffer, dot_size: f32, angle_radians: f32) {
     let (sin_a, cos_a) = angle_radians.sin_cos();
     let max_dist_sq = (dot_size * dot_size) / 2.0;
 
+    // Squared dot radius per 8-bit luminance, computed with the exact per-pixel
+    // expression so output is unchanged.
+    let mut radius_sq = [0.0f32; 256];
+    for (l, slot) in radius_sq.iter_mut().enumerate() {
+        let lum = (l as f32 / 254.0).min(1.0);
+        *slot = (1.0 - lum) * max_dist_sq;
+    }
+    let radius_sq = &radius_sq;
+
     let pixels = fb.as_mut_slice();
 
     #[cfg(feature = "parallel")]
@@ -56,7 +65,6 @@ pub fn apply_halftone(fb: &mut Framebuffer, dot_size: f32, angle_radians: f32) {
             let b = (p & 0xFF) as u32;
 
             let lum_i = (19595 * r + 38469 * g + 7471 * b) >> 16;
-            let lum = (lum_i as f32 / 254.0).min(1.0);
 
             // Find the center of the nearest halftone cell in the rotated space.
             // ⚡ Bolt: Replace f32::round() with fast integer casting
@@ -72,7 +80,7 @@ pub fn apply_halftone(fb: &mut Framebuffer, dot_size: f32, angle_radians: f32) {
             let dist_sq = dx * dx + dy * dy;
 
             // The radius of the dot we should draw (squared).
-            let dot_radius_sq = (1.0 - lum) * max_dist_sq;
+            let dot_radius_sq = radius_sq[(lum_i & 0xFF) as usize];
 
             // If the pixel is inside the dot radius, it's black. Otherwise, white.
             *pixel = if dist_sq < dot_radius_sq {
