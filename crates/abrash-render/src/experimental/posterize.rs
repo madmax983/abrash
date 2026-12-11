@@ -50,18 +50,31 @@ pub fn apply_posterize(fb: &mut Framebuffer, config: &PosterizeConfig) {
     let levels_minus_1 = (levels - 1.0) as u32;
     let safe_divisor = levels_minus_1.max(1);
 
-    for pixel in fb.as_mut_slice().iter_mut() {
+    let quantize = |v: u32| (((v * levels_minus_1 + 127) / 255 * 255) / safe_divisor).min(255);
+
+    // ⚡ Bolt: the mapping depends only on the 8-bit channel value, so evaluate
+    // it 256 times and index per channel instead of dividing per channel per pixel.
+    let pixels = fb.as_mut_slice();
+    if pixels.len() < 1024 {
+        for pixel in pixels.iter_mut() {
+            let p = *pixel;
+            *pixel = (p & 0xFF00_0000)
+                | (quantize((p >> 16) & 0xFF) << 16)
+                | (quantize((p >> 8) & 0xFF) << 8)
+                | quantize(p & 0xFF);
+        }
+        return;
+    }
+    let mut lut = [0u32; 256];
+    for (v, slot) in lut.iter_mut().enumerate() {
+        *slot = quantize(v as u32);
+    }
+    for pixel in pixels.iter_mut() {
         let p = *pixel;
-        let a = p & 0xFF00_0000;
-        let r = (p >> 16) & 0xFF;
-        let g = (p >> 8) & 0xFF;
-        let b = p & 0xFF;
-
-        let new_r = ((r * levels_minus_1 + 127) / 255 * 255) / safe_divisor;
-        let new_g = ((g * levels_minus_1 + 127) / 255 * 255) / safe_divisor;
-        let new_b = ((b * levels_minus_1 + 127) / 255 * 255) / safe_divisor;
-
-        *pixel = a | (new_r.min(255) << 16) | (new_g.min(255) << 8) | new_b.min(255);
+        *pixel = (p & 0xFF00_0000)
+            | (lut[((p >> 16) & 0xFF) as usize] << 16)
+            | (lut[((p >> 8) & 0xFF) as usize] << 8)
+            | lut[(p & 0xFF) as usize];
     }
 }
 
