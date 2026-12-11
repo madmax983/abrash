@@ -1033,3 +1033,8 @@ required-features = ["nova"]
 name = "bolt_duotone_profile"
 path = "examples/bolt_duotone_profile.rs"
 required-features = ["nova"]
+
+[[example]]
+name = "bolt_posterize_profile"
+path = "examples/bolt_posterize_profile.rs"
+required-features = ["nova"]
