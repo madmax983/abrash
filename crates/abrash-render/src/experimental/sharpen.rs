@@ -4,6 +4,9 @@
 
 use crate::framebuffer::Framebuffer;
 
+const RB: u32 = 0x00FF_00FF;
+const G: u32 = 0x0000_FF00;
+
 /// Applies a sharpen effect to the framebuffer.
 ///
 /// Uses a 3x3 convolution kernel to enhance edges.
@@ -48,39 +51,39 @@ pub fn apply_sharpen(fb: &mut Framebuffer, amount: f32) {
 
         let process_row = |(y_idx, row): (usize, &mut [u32])| {
             let y = y_idx + 1; // actual y in the full image
-            let row_start = y * width;
-            let prev_row = (y - 1) * width;
-            let next_row = (y + 1) * width;
+            let prev = &src[(y - 1) * width..y * width];
+            let curr = &src[y * width..(y + 1) * width];
+            let next = &src[(y + 1) * width..(y + 2) * width];
 
-            for x in 1..(width - 1) {
-                let center_idx = row_start + x;
+            // Equal-length shifted views let the optimizer drop the per-pixel bounds
+            // checks and vectorize the loop.
+            let n = width - 2;
+            let out_row = &mut row[1..=n];
+            let top = &prev[1..=n];
+            let bottom = &next[1..=n];
+            let left = &curr[..n];
+            let mid = &curr[1..=n];
+            let right = &curr[2..n + 2];
 
-                // Read 5 pixels (center + 4 neighbors)
-                let center_c = src[center_idx];
-                let top_c = src[prev_row + x];
-                let bottom_c = src[next_row + x];
-                let left_c = src[row_start + x - 1];
-                let right_c = src[row_start + x + 1];
+            for i in 0..n {
+                let top_c = top[i];
+                let bottom_c = bottom[i];
+                let left_c = left[i];
+                let center_c = mid[i];
+                let right_c = right[i];
 
-                // Extract center
-                let c_r = ((center_c >> 16) & 0xFF) as i32;
-                let c_g = ((center_c >> 8) & 0xFF) as i32;
-                let c_b = (center_c & 0xFF) as i32;
+                // Sum the four neighbours per channel with SWAR: R and B share one
+                // register (16-bit lanes, max 4*255 fits), G gets its own. The integer
+                // sums are identical to adding each neighbour separately.
+                let side_rb = (top_c & RB) + (bottom_c & RB) + (left_c & RB) + (right_c & RB);
+                let side_g = (top_c & G) + (bottom_c & G) + (left_c & G) + (right_c & G);
 
-                let mut r_sum = c_r * center_weight_fixed;
-                let mut g_sum = c_g * center_weight_fixed;
-                let mut b_sum = c_b * center_weight_fixed;
-
-                // Add sides inline
-                for &side_c in &[top_c, bottom_c, left_c, right_c] {
-                    let s_r = ((side_c >> 16) & 0xFF) as i32;
-                    let s_g = ((side_c >> 8) & 0xFF) as i32;
-                    let s_b = (side_c & 0xFF) as i32;
-
-                    r_sum += s_r * side_weight_fixed;
-                    g_sum += s_g * side_weight_fixed;
-                    b_sum += s_b * side_weight_fixed;
-                }
+                let r_sum = (((center_c >> 16) & 0xFF) as i32) * center_weight_fixed
+                    + ((side_rb >> 16) as i32) * side_weight_fixed;
+                let g_sum = (((center_c >> 8) & 0xFF) as i32) * center_weight_fixed
+                    + ((side_g >> 8) as i32) * side_weight_fixed;
+                let b_sum = ((center_c & 0xFF) as i32) * center_weight_fixed
+                    + ((side_rb & 0xFFFF) as i32) * side_weight_fixed;
 
                 let r = (r_sum >> 8).clamp(0, 255) as u32;
                 let g = (g_sum >> 8).clamp(0, 255) as u32;
@@ -89,7 +92,7 @@ pub fn apply_sharpen(fb: &mut Framebuffer, amount: f32) {
                 // preserve alpha
                 let a = center_c & 0xFF00_0000;
 
-                row[x] = a | (r << 16) | (g << 8) | b;
+                out_row[i] = a | (r << 16) | (g << 8) | b;
             }
         };
 
