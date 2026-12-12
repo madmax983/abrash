@@ -6,9 +6,7 @@
 //! Not a criterion benchmark: wall-clock is unreliable on this machine. Run
 //! under `valgrind --tool=callgrind`. Windowing/present is skipped.
 use abrash::framebuffer::Framebuffer;
-use abrash_render::experimental::directional_blur::{
-    DirectionalBlurConfig, apply_directional_blur,
-};
+use abrash_render::experimental::directional_blur::{DirectionalBlurConfig, apply_directional_blur};
 use std::hint::black_box;
 
 const WIDTH: u32 = 800;
