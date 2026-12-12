@@ -34,7 +34,11 @@ fn fill_pattern(fb: &mut Framebuffer, zb: &mut ZBuffer, phase: u32) {
             }
         }
     }
-    for (cx, cy, rad, z) in [(200i32, 350i32, 90i32, -0.6f32), (520, 400, 70, -0.3), (650, 250, 60, -0.5)] {
+    for (cx, cy, rad, z) in [
+        (200i32, 350i32, 90i32, -0.6f32),
+        (520, 400, 70, -0.3),
+        (650, 250, 60, -0.5),
+    ] {
         for y in (cy - rad)..(cy + rad) {
             for x in (cx - rad)..(cx + rad) {
                 let (dx, dy) = (x - cx, y - cy);
@@ -47,7 +51,10 @@ fn fill_pattern(fb: &mut Framebuffer, zb: &mut ZBuffer, phase: u32) {
 }
 
 fn main() {
-    let frames: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(5);
+    let frames: usize = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5);
     let fill_only = std::env::args().nth(2).as_deref() == Some("fill");
     let mut fb = Framebuffer::new(WIDTH as u32, HEIGHT as u32).unwrap();
     let mut zb = ZBuffer::new(WIDTH as u32, HEIGHT as u32).unwrap();
