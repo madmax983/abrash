@@ -14,6 +14,8 @@ use rayon::prelude::*;
 
 thread_local! {
     static SOURCE_PIXELS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static LUM_PLANE: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static DEPTH_PLANE: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Configuration for the Cel Shading effect.
@@ -63,6 +65,8 @@ pub fn apply_cel_shade(fb: &mut Framebuffer, zb: &ZBuffer, config: &CelShadeConf
 
     SOURCE_PIXELS.with(|source_pixels_cell| {
         let mut source_pixels = source_pixels_cell.borrow_mut();
+        let mut lum_plane = LUM_PLANE.with(RefCell::take);
+        let mut depth_plane = DEPTH_PLANE.with(RefCell::take);
         let fb_slice = fb.as_slice();
 
         // ⚡ Bolt: Eliminate `.to_vec()` and instead dynamically resize the thread-local buffer
@@ -75,7 +79,28 @@ pub fn apply_cel_shade(fb: &mut Framebuffer, zb: &ZBuffer, config: &CelShadeConf
         // Extract as immutable reference to pass into the parallel iterator safely
         let src_pixels: &[u32] = &source_pixels;
 
+        // ⚡ Bolt: Each pixel feeds eight Sobel taps, so normalise its luminance and
+        // depth once into planes instead of recomputing them for every neighbour.
         let depths = zb.as_slice();
+        lum_plane.clear();
+        lum_plane.extend(src_pixels.iter().map(|&p| get_lum(p)));
+        depth_plane.clear();
+        depth_plane.extend(depths.iter().map(|&z| extract_depth(z)));
+        let lums: &[f32] = &lum_plane;
+        let depths: &[f32] = &depth_plane;
+
+        // ⚡ Bolt: Quantized value of every 8-bit channel value, built with the same
+        // arithmetic as `quantize_color`, so per-pixel quantization is three loads.
+        let quant_lut: [u32; 256] = std::array::from_fn(|v| quantize_channel(v as u32, levels));
+        let quantize = |c: u32| -> u32 {
+            if levels <= 1 {
+                return c;
+            }
+            (c & 0xFF00_0000)
+                | (quant_lut[((c >> 16) & 0xFF) as usize] << 16)
+                | (quant_lut[((c >> 8) & 0xFF) as usize] << 8)
+                | quant_lut[(c & 0xFF) as usize]
+        };
         let dest_pixels = fb.as_mut_slice();
 
         // Sobel kernels
@@ -87,7 +112,7 @@ pub fn apply_cel_shade(fb: &mut Framebuffer, zb: &ZBuffer, config: &CelShadeConf
             for (x, pixel_out) in dest_row.iter_mut().enumerate() {
                 if x == 0 || x == width - 1 || y == 0 || y == height - 1 {
                     // Keep original (quantized) at the very border to avoid OOB
-                    *pixel_out = quantize_color(src_pixels[y * width + x], levels);
+                    *pixel_out = quantize(src_pixels[y * width + x]);
                     continue;
                 }
 
@@ -113,14 +138,14 @@ pub fn apply_cel_shade(fb: &mut Framebuffer, zb: &ZBuffer, config: &CelShadeConf
                 let br = b_idx + 1;
 
                 // Collect Depths (Handling infinity)
-                let d_tl = extract_depth(depths[tl]);
-                let d_tc = extract_depth(depths[tc]);
-                let d_tr = extract_depth(depths[tr]);
-                let d_ml = extract_depth(depths[ml]);
-                let d_mr = extract_depth(depths[mr]);
-                let d_bl = extract_depth(depths[bl]);
-                let d_bc = extract_depth(depths[bc]);
-                let d_br = extract_depth(depths[br]);
+                let d_tl = depths[tl];
+                let d_tc = depths[tc];
+                let d_tr = depths[tr];
+                let d_ml = depths[ml];
+                let d_mr = depths[mr];
+                let d_bl = depths[bl];
+                let d_bc = depths[bc];
+                let d_br = depths[br];
 
                 gx_z += -d_tl + d_tr;
                 gx_z += -2.0 * d_ml + 2.0 * d_mr;
@@ -134,14 +159,14 @@ pub fn apply_cel_shade(fb: &mut Framebuffer, zb: &ZBuffer, config: &CelShadeConf
                 let edge_z_sq = gx_z * gx_z + gy_z * gy_z;
 
                 // Collect Luminance
-                let l_tl = get_lum(src_pixels[tl]);
-                let l_tc = get_lum(src_pixels[tc]);
-                let l_tr = get_lum(src_pixels[tr]);
-                let l_ml = get_lum(src_pixels[ml]);
-                let l_mr = get_lum(src_pixels[mr]);
-                let l_bl = get_lum(src_pixels[bl]);
-                let l_bc = get_lum(src_pixels[bc]);
-                let l_br = get_lum(src_pixels[br]);
+                let l_tl = lums[tl];
+                let l_tc = lums[tc];
+                let l_tr = lums[tr];
+                let l_ml = lums[ml];
+                let l_mr = lums[mr];
+                let l_bl = lums[bl];
+                let l_bc = lums[bc];
+                let l_br = lums[br];
 
                 gx_l += -l_tl + l_tr;
                 gx_l += -2.0 * l_ml + 2.0 * l_mr;
@@ -160,7 +185,7 @@ pub fn apply_cel_shade(fb: &mut Framebuffer, zb: &ZBuffer, config: &CelShadeConf
                 if combined_edge_sq > edge_thresh * edge_thresh {
                     *pixel_out = edge_color;
                 } else {
-                    *pixel_out = quantize_color(src_pixels[center_idx], levels);
+                    *pixel_out = quantize(src_pixels[center_idx]);
                 }
             }
         };
@@ -184,6 +209,9 @@ pub fn apply_cel_shade(fb: &mut Framebuffer, zb: &ZBuffer, config: &CelShadeConf
                     process_row(y, row);
                 });
         }
+
+        LUM_PLANE.with(|c| c.replace(lum_plane));
+        DEPTH_PLANE.with(|c| c.replace(depth_plane));
     });
 }
 
@@ -208,20 +236,21 @@ fn quantize_color(color: u32, levels: u32) -> u32 {
         return color; // No quantization if levels is 1 or less
     }
 
-    let factor = 255.0 / (levels - 1) as f32;
-    let inv_factor = (levels - 1) as f32 / 255.0;
-
     let a = color & 0xFF00_0000;
-    let r = ((color >> 16) & 0xFF) as f32;
-    let g = ((color >> 8) & 0xFF) as f32;
-    let b = (color & 0xFF) as f32;
-
-    // ⚡ Bolt: Replace f32::round() with fast integer casting
-    let qr = (((r * inv_factor + 0.5) as i32 as f32) * factor).clamp(0.0, 255.0) as u32;
-    let qg = (((g * inv_factor + 0.5) as i32 as f32) * factor).clamp(0.0, 255.0) as u32;
-    let qb = (((b * inv_factor + 0.5) as i32 as f32) * factor).clamp(0.0, 255.0) as u32;
+    let qr = quantize_channel((color >> 16) & 0xFF, levels);
+    let qg = quantize_channel((color >> 8) & 0xFF, levels);
+    let qb = quantize_channel(color & 0xFF, levels);
 
     a | (qr << 16) | (qg << 8) | qb
+}
+
+/// Quantizes one 8-bit channel value to `levels` evenly spaced steps (`levels` > 1).
+#[inline(always)]
+fn quantize_channel(value: u32, levels: u32) -> u32 {
+    let factor = 255.0 / (levels - 1) as f32;
+    let inv_factor = (levels - 1) as f32 / 255.0;
+    // ⚡ Bolt: Replace f32::round() with fast integer casting
+    (((value as f32 * inv_factor + 0.5) as i32 as f32) * factor).clamp(0.0, 255.0) as u32
 }
 
 #[cfg(test)]
