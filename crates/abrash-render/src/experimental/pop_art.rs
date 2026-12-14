@@ -56,6 +56,17 @@ pub fn apply_pop_art(dest: &mut Framebuffer, source: &Framebuffer, config: &PopA
     let src_pixels = source.as_slice();
     let dest_pixels = dest.as_mut_slice();
 
+    // Per-channel luminance terms. Each entry is computed with the exact f32 expression the
+    // per-pixel path used, and summed in the same order, so results are bit-identical.
+    let mut lut = LumLut([[0.0; 256]; 3]);
+    for v in 0..256usize {
+        let c = v as f32 / 255.0;
+        lut.0[0][v] = 0.299 * c;
+        lut.0[1][v] = 0.587 * c;
+        lut.0[2][v] = 0.114 * c;
+    }
+    let lut = &lut;
+
     #[cfg(feature = "parallel")]
     {
         use rayon::prelude::*;
@@ -65,7 +76,7 @@ pub fn apply_pop_art(dest: &mut Framebuffer, source: &Framebuffer, config: &PopA
             .take(height)
             .for_each(|(y, dest_row)| {
                 process_row(
-                    y, dest_row, src_pixels, width, height, half_w, half_h, config,
+                    y, dest_row, src_pixels, width, height, half_w, half_h, config, lut,
                 );
             });
     }
@@ -74,11 +85,13 @@ pub fn apply_pop_art(dest: &mut Framebuffer, source: &Framebuffer, config: &PopA
     {
         for (y, dest_row) in dest_pixels.chunks_exact_mut(width).enumerate().take(height) {
             process_row(
-                y, dest_row, src_pixels, width, height, half_w, half_h, config,
+                y, dest_row, src_pixels, width, height, half_w, half_h, config, lut,
             );
         }
     }
 }
+
+struct LumLut([[f32; 256]; 3]);
 
 #[inline(always)]
 fn process_row(
@@ -90,6 +103,7 @@ fn process_row(
     half_w: usize,
     half_h: usize,
     config: &PopArtConfig,
+    lut: &LumLut,
 ) {
     // Determine which vertical half we're in
     let is_top = y < half_h;
@@ -102,39 +116,27 @@ fn process_row(
     };
     let src_row_start = sy * width;
 
-    for x in 0..width {
-        // Determine which horizontal half we're in
-        let is_left = x < half_w;
+    let (pal_l, pal_r) = if is_top {
+        (config.palette_tl, config.palette_tr)
+    } else {
+        (config.palette_bl, config.palette_br)
+    };
+    let src_row = &src_pixels[src_row_start..src_row_start + width];
 
-        // Calculate source X (scale by 2)
-        let sx = if is_left {
-            (x * 2).min(width - 1)
+    for (x, out) in dest_row.iter_mut().enumerate() {
+        let (sx, palette) = if x < half_w {
+            ((x * 2).min(width - 1), pal_l)
         } else {
-            ((x - half_w) * 2).min(width - 1)
+            (((x - half_w) * 2).min(width - 1), pal_r)
         };
-
-        // Sample source pixel
-        let src_color = src_pixels[src_row_start + sx];
-
-        // Calculate luminance
-        let r = ((src_color >> 16) & 0xFF) as f32 / 255.0;
-        let g = ((src_color >> 8) & 0xFF) as f32 / 255.0;
-        let b = (src_color & 0xFF) as f32 / 255.0;
-        let luminance = 0.299 * r + 0.587 * g + 0.114 * b;
-
-        // Select palette based on quadrant
-        let palette = match (is_top, is_left) {
-            (true, true) => config.palette_tl,
-            (true, false) => config.palette_tr,
-            (false, true) => config.palette_bl,
-            (false, false) => config.palette_br,
-        };
-
-        // Apply thresholding
-        dest_row[x] = if luminance < config.threshold {
-            palette.0 // Dark color
+        let src_color = src_row[sx];
+        let luminance = lut.0[0][((src_color >> 16) & 0xFF) as usize]
+            + lut.0[1][((src_color >> 8) & 0xFF) as usize]
+            + lut.0[2][(src_color & 0xFF) as usize];
+        *out = if luminance < config.threshold {
+            palette.0
         } else {
-            palette.1 // Light color
+            palette.1
         };
     }
 }
