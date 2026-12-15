@@ -47,9 +47,9 @@ impl Default for DitherConfig {
 /// Replaced `.chunks_mut(width)` with `.chunks_exact_mut(width)` to eliminate
 pub fn apply_dither(fb: &mut Framebuffer, config: DitherConfig) {
     match config.mode {
-        DitherMode::Ordered2x2 => apply_ordered_dither(fb, config.color_depth, &BAYER_2X2, 2),
-        DitherMode::Ordered4x4 => apply_ordered_dither(fb, config.color_depth, &BAYER_4X4, 4),
-        DitherMode::Ordered8x8 => apply_ordered_dither(fb, config.color_depth, &BAYER_8X8, 8),
+        DitherMode::Ordered2x2 => apply_ordered_dither::<2, 4>(fb, config.color_depth, &BAYER_2X2),
+        DitherMode::Ordered4x4 => apply_ordered_dither::<4, 16>(fb, config.color_depth, &BAYER_4X4),
+        DitherMode::Ordered8x8 => apply_ordered_dither::<8, 64>(fb, config.color_depth, &BAYER_8X8),
         DitherMode::FloydSteinberg => apply_floyd_steinberg(fb, config.color_depth),
     }
 }
@@ -82,7 +82,11 @@ const BAYER_8X8: [u8; 64] = [
     63, 31, 55, 23, 61, 29, 53, 21
 ];
 
-fn apply_ordered_dither(fb: &mut Framebuffer, depth: u8, matrix: &[u8], size: usize) {
+fn apply_ordered_dither<const N: usize, const NN: usize>(
+    fb: &mut Framebuffer,
+    depth: u8,
+    matrix: &[u8; NN],
+) {
     let mut quantize_lut = [0u8; 512];
     for i in 0..512 {
         quantize_lut[i] = quantize((i as f32) - 128.0, depth);
@@ -98,40 +102,43 @@ fn apply_ordered_dither(fb: &mut Framebuffer, depth: u8, matrix: &[u8], size: us
     // matrix value M in [0, N^2-1].
     // Normalized: M / N^2 - 0.5 (range -0.5 to 0.5 approx)
     // Offset = Normalized * step
-    let matrix_scale = step / (size * size) as f32;
+    let matrix_scale = step / NN as f32;
 
-    // Precompute offset table mapped to integer space
-    let mut offset_table = vec![0i32; size * size];
-    for i in 0..size * size {
-        let bayer_val = f32::from(matrix[i]);
-        let offset = (bayer_val - (size * size) as f32 * 0.5) * matrix_scale;
+    // Precompute offset table mapped to integer space (the +128 LUT bias is folded in).
+    let mut offset_table = [[0i32; N]; N];
+    for (i, &m) in matrix.iter().enumerate() {
+        let bayer_val = f32::from(m);
+        let offset = (bayer_val - NN as f32 * 0.5) * matrix_scale;
         // ⚡ Bolt: Replace f32::round() with fast integer casting
         // The coordinates are shifted by 16384.0 to ensure they are always positive
-        offset_table[i] = ((offset + 16384.5) as i32 as f32 - 16384.0) as i32;
+        offset_table[i / N][i % N] = ((offset + 16384.5) as i32 as f32 - 16384.0) as i32 + 128;
     }
 
+    let dither = |pixel: u32, bias: i32| -> u32 {
+        let r = ((pixel >> 16) & 0xFF) as i32;
+        let g = ((pixel >> 8) & 0xFF) as i32;
+        let b = (pixel & 0xFF) as i32;
+        let r_new = quantize_lut[(r + bias).clamp(0, 511) as usize];
+        let g_new = quantize_lut[(g + bias).clamp(0, 511) as usize];
+        let b_new = quantize_lut[(b + bias).clamp(0, 511) as usize];
+        (pixel & 0xFF00_0000)
+            | (u32::from(r_new) << 16)
+            | (u32::from(g_new) << 8)
+            | u32::from(b_new)
+    };
+
+    // ⚡ Bolt: `N` is a compile-time constant, so the per-pixel `x % N` / `y % N`
+    // divisions become a fixed-length inner loop over the matrix row.
     for (y, row) in pixels.chunks_exact_mut(width).take(height).enumerate() {
-        let y_mod = y % size;
-        let row_offset_base = y_mod * size;
-
-        for (x, pixel_out) in row.iter_mut().enumerate() {
-            let x_mod = x % size;
-            let offset_val = offset_table[row_offset_base + x_mod];
-
-            let pixel = *pixel_out;
-            let r = ((pixel >> 16) & 0xFF) as i32;
-            let g = ((pixel >> 8) & 0xFF) as i32;
-            let b = (pixel & 0xFF) as i32;
-
-            // Offset by 128 to match LUT mapping
-            let r_new = quantize_lut[(r + offset_val + 128).clamp(0, 511) as usize];
-            let g_new = quantize_lut[(g + offset_val + 128).clamp(0, 511) as usize];
-            let b_new = quantize_lut[(b + offset_val + 128).clamp(0, 511) as usize];
-
-            *pixel_out = (pixel & 0xFF00_0000)
-                | (u32::from(r_new) << 16)
-                | (u32::from(g_new) << 8)
-                | u32::from(b_new);
+        let offsets = &offset_table[y % N];
+        let mut chunks = row.chunks_exact_mut(N);
+        for chunk in &mut chunks {
+            for (pixel_out, &bias) in chunk.iter_mut().zip(offsets.iter()) {
+                *pixel_out = dither(*pixel_out, bias);
+            }
+        }
+        for (pixel_out, &bias) in chunks.into_remainder().iter_mut().zip(offsets.iter()) {
+            *pixel_out = dither(*pixel_out, bias);
         }
     }
 }
@@ -150,77 +157,67 @@ fn apply_floyd_steinberg(fb: &mut Framebuffer, depth: u8) {
         quantize_lut[i] = quantize((i as f32) - 128.0, depth);
     }
 
-    // Only allocate two rows instead of the entire image
-    let mut curr_row = vec![0.0f32; width * 3];
-    let mut next_row = vec![0.0f32; width * 3];
+    // ⚡ Bolt: Rows carry one padding cell on each side (pixel x lives at x + 1), so the
+    // diffusion writes need no `x > 0` / `x + 1 < width` / `y + 1 < height` branches.
+    // Error pushed into padding (or past the last row) is never read back.
+    let mut curr_row = vec![[0.0f32; 3]; width + 2];
+    let mut next_row = vec![[0.0f32; 3]; width + 2];
 
-    // Initialize first row
-    for x in 0..width {
-        let p = pixels[x];
-        curr_row[x * 3] = ((p >> 16) & 0xFF) as f32;
-        curr_row[x * 3 + 1] = ((p >> 8) & 0xFF) as f32;
-        curr_row[x * 3 + 2] = (p & 0xFF) as f32;
-    }
+    let load_row = |dst: &mut [[f32; 3]], src: &[u32]| {
+        for (d, &p) in dst[1..=width].iter_mut().zip(src) {
+            *d = [
+                ((p >> 16) & 0xFF) as f32,
+                ((p >> 8) & 0xFF) as f32,
+                (p & 0xFF) as f32,
+            ];
+        }
+    };
+
+    load_row(&mut curr_row, &pixels[..width]);
+
+    // Round-to-nearest via integer cast, biased by +128 for the LUT.
+    let lut_index = |v: f32| -> usize {
+        (((v + 16384.5) as i32 as f32 - 16384.0) as i32 + 128).clamp(0, 511) as usize
+    };
 
     for y in 0..height {
-        // Initialize next row if it exists
         if y + 1 < height {
-            let row_offset = (y + 1) * width;
-            for x in 0..width {
-                let p = pixels[row_offset + x];
-                next_row[x * 3] = ((p >> 16) & 0xFF) as f32;
-                next_row[x * 3 + 1] = ((p >> 8) & 0xFF) as f32;
-                next_row[x * 3 + 2] = (p & 0xFF) as f32;
-            }
+            load_row(&mut next_row, &pixels[(y + 1) * width..(y + 2) * width]);
         }
 
-        let row_offset = y * width;
-        for x in 0..width {
-            let idx = x * 3;
-            let r_old = curr_row[idx];
-            let g_old = curr_row[idx + 1];
-            let b_old = curr_row[idx + 2];
+        let row = &mut pixels[y * width..(y + 1) * width];
+        for (x, out) in row.iter_mut().enumerate() {
+            let [r_old, g_old, b_old] = curr_row[x + 1];
 
-            // Offset by 128 to match LUT mapping
-            // ⚡ Bolt: Replace f32::round() with fast integer casting
-            let r_new = quantize_lut
-                [(((r_old + 16384.5) as i32 as f32 - 16384.0) as i32 + 128).clamp(0, 511) as usize];
-            let g_new = quantize_lut
-                [(((g_old + 16384.5) as i32 as f32 - 16384.0) as i32 + 128).clamp(0, 511) as usize];
-            let b_new = quantize_lut
-                [(((b_old + 16384.5) as i32 as f32 - 16384.0) as i32 + 128).clamp(0, 511) as usize];
+            let r_new = quantize_lut[lut_index(r_old)];
+            let g_new = quantize_lut[lut_index(g_old)];
+            let b_new = quantize_lut[lut_index(b_old)];
 
-            let p_idx = row_offset + x;
-            pixels[p_idx] = (pixels[p_idx] & 0xFF00_0000)
+            *out = (*out & 0xFF00_0000)
                 | (u32::from(r_new) << 16)
                 | (u32::from(g_new) << 8)
                 | u32::from(b_new);
 
-            let r_err = r_old - f32::from(r_new);
-            let g_err = g_old - f32::from(g_new);
-            let b_err = b_old - f32::from(b_new);
+            let err = [
+                r_old - f32::from(r_new),
+                g_old - f32::from(g_new),
+                b_old - f32::from(b_new),
+            ];
 
-            if x + 1 < width {
-                add_error(&mut curr_row, idx + 3, r_err, g_err, b_err, 7.0 / 16.0);
-            }
-            if y + 1 < height {
-                if x > 0 {
-                    add_error(&mut next_row, idx - 3, r_err, g_err, b_err, 3.0 / 16.0);
-                }
-                add_error(&mut next_row, idx, r_err, g_err, b_err, 5.0 / 16.0);
-                if x + 1 < width {
-                    add_error(&mut next_row, idx + 3, r_err, g_err, b_err, 1.0 / 16.0);
-                }
-            }
+            add_error(&mut curr_row[x + 2], err, 7.0 / 16.0);
+            add_error(&mut next_row[x], err, 3.0 / 16.0);
+            add_error(&mut next_row[x + 1], err, 5.0 / 16.0);
+            add_error(&mut next_row[x + 2], err, 1.0 / 16.0);
         }
         std::mem::swap(&mut curr_row, &mut next_row);
     }
 }
 
-fn add_error(buffer: &mut [f32], idx: usize, r_err: f32, g_err: f32, b_err: f32, factor: f32) {
-    buffer[idx] += r_err * factor;
-    buffer[idx + 1] += g_err * factor;
-    buffer[idx + 2] += b_err * factor;
+#[inline(always)]
+fn add_error(cell: &mut [f32; 3], err: [f32; 3], factor: f32) {
+    cell[0] += err[0] * factor;
+    cell[1] += err[1] * factor;
+    cell[2] += err[2] * factor;
 }
 
 /// Quantizes a value to the specified bit depth.
