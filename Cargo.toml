@@ -1043,3 +1043,8 @@ required-features = ["nova"]
 name = "bolt_cel_shade_profile"
 path = "examples/bolt_cel_shade_profile.rs"
 required-features = ["nova"]
+
+[[example]]
+name = "bolt_crt_profile"
+path = "examples/bolt_crt_profile.rs"
+required-features = ["nova"]
