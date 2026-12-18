@@ -31,33 +31,46 @@ pub fn apply_color_blindness(fb: &mut Framebuffer, cvd_type: ColorBlindnessType)
 
     // The transformation matrices are based on standard CVD models (e.g. Machado et al. 2009).
     // The values are pre-calculated for severe forms of each CVD type.
-    let matrix: [f32; 9] = match cvd_type {
-        ColorBlindnessType::Protanopia => [
-            0.56667, 0.43333, 0.00000, 0.55833, 0.44167, 0.00000, 0.00000, 0.24167, 0.75833,
-        ],
-        ColorBlindnessType::Deuteranopia => [
-            0.62500, 0.37500, 0.00000, 0.70000, 0.30000, 0.00000, 0.00000, 0.30000, 0.70000,
-        ],
-        ColorBlindnessType::Tritanopia => [
-            0.95000, 0.05000, 0.00000, 0.00000, 0.43333, 0.56667, 0.00000, 0.47500, 0.52500,
-        ],
-        ColorBlindnessType::Achromatopsia => [
-            0.29900, 0.58700, 0.11400, 0.29900, 0.58700, 0.11400, 0.29900, 0.58700, 0.11400,
-        ],
-    };
+    //
+    // ⚡ Bolt: each arm passes a compile-time matrix to an always-inlined kernel,
+    // so coefficients become immediates and zero coefficients vanish.
+    match cvd_type {
+        ColorBlindnessType::Protanopia => run(
+            pixels,
+            fixed([
+                0.56667, 0.43333, 0.0, 0.55833, 0.44167, 0.0, 0.0, 0.24167, 0.75833,
+            ]),
+        ),
+        ColorBlindnessType::Deuteranopia => run(
+            pixels,
+            fixed([0.625, 0.375, 0.0, 0.7, 0.3, 0.0, 0.0, 0.3, 0.7]),
+        ),
+        ColorBlindnessType::Tritanopia => run(
+            pixels,
+            fixed([0.95, 0.05, 0.0, 0.0, 0.43333, 0.56667, 0.0, 0.475, 0.525]),
+        ),
+        ColorBlindnessType::Achromatopsia => run(
+            pixels,
+            fixed([
+                0.299, 0.587, 0.114, 0.299, 0.587, 0.114, 0.299, 0.587, 0.114,
+            ]),
+        ),
+    }
+}
 
-    // Pre-convert to fixed point integers (x65536) to avoid slow f32 operations
-    // in the hot per-pixel inner loop.
-    let m00 = (matrix[0] * 65536.0) as i32;
-    let m01 = (matrix[1] * 65536.0) as i32;
-    let m02 = (matrix[2] * 65536.0) as i32;
-    let m10 = (matrix[3] * 65536.0) as i32;
-    let m11 = (matrix[4] * 65536.0) as i32;
-    let m12 = (matrix[5] * 65536.0) as i32;
-    let m20 = (matrix[6] * 65536.0) as i32;
-    let m21 = (matrix[7] * 65536.0) as i32;
-    let m22 = (matrix[8] * 65536.0) as i32;
+/// Pre-convert to fixed point integers (x65536).
+const fn fixed(m: [f32; 9]) -> [i32; 9] {
+    let mut out = [0i32; 9];
+    let mut i = 0;
+    while i < 9 {
+        out[i] = (m[i] * 65536.0) as i32;
+        i += 1;
+    }
+    out
+}
 
+#[inline(always)]
+fn run(pixels: &mut [u32], m: [i32; 9]) {
     #[cfg(feature = "parallel")]
     let pixel_iter = pixels.par_iter_mut();
     #[cfg(not(feature = "parallel"))]
@@ -70,9 +83,9 @@ pub fn apply_color_blindness(fb: &mut Framebuffer, cvd_type: ColorBlindnessType)
         let g = ((p >> 8) & 0xFF) as i32;
         let b = (p & 0xFF) as i32;
 
-        let new_r = ((r * m00 + g * m01 + b * m02) >> 16).clamp(0, 255) as u32;
-        let new_g = ((r * m10 + g * m11 + b * m12) >> 16).clamp(0, 255) as u32;
-        let new_b = ((r * m20 + g * m21 + b * m22) >> 16).clamp(0, 255) as u32;
+        let new_r = ((r * m[0] + g * m[1] + b * m[2]) >> 16).clamp(0, 255) as u32;
+        let new_g = ((r * m[3] + g * m[4] + b * m[5]) >> 16).clamp(0, 255) as u32;
+        let new_b = ((r * m[6] + g * m[7] + b * m[8]) >> 16).clamp(0, 255) as u32;
 
         *pixel = a | (new_r << 16) | (new_g << 8) | new_b;
     });
