@@ -48,11 +48,19 @@ pub fn apply_black_hole(fb: &mut Framebuffer, center_x: f32, center_y: f32, mass
         #[cfg(not(feature = "parallel"))]
         let row_iter = dst_pixels.chunks_exact_mut(width).enumerate();
 
+        // Copy captured scalars into locals so the per-pixel loop does not
+        // reload them through references after every pixel store.
+        let wf = width as f32;
+        let hf = height as f32;
+        // Widths/heights above 2^24 are not exactly representable as f32, so
+        // the float bounds test below is only used when it is exact.
+        let float_bounds_exact = width <= (1 << 24) && height <= (1 << 24);
+
         row_iter.for_each(|(y, row)| {
             let dy = (y as f32) - center_y;
             let dy_sq = dy * dy;
 
-            for (x, pixel) in row.iter_mut().enumerate().take(width) {
+            for (x, pixel) in row.iter_mut().enumerate() {
                 let dx = (x as f32) - center_x;
                 let dist_sq = dx * dx + dy_sq;
 
@@ -68,7 +76,6 @@ pub fn apply_black_hole(fb: &mut Framebuffer, center_x: f32, center_y: f32, mass
                 // A simple mapping: distance' = distance / (1 - mass/distance)
                 let dist = dist_sq.sqrt();
 
-                // Avoid division by zero at the exact event horizon boundary (handled by dist_sq <= mass_sq check mostly)
                 // The closer to mass, the closer to 1.0 (1 - 0.99) -> 0.01
                 // So distortion becomes very small, making 1.0/distortion very large.
                 let distortion = 1.0 - (mass / dist);
@@ -76,19 +83,25 @@ pub fn apply_black_hole(fb: &mut Framebuffer, center_x: f32, center_y: f32, mass
                 // To prevent sampling infinitely far away right at the boundary, clamp it slightly
                 let clamped_distortion = distortion.max(0.01);
 
-                let src_dx = dx / clamped_distortion;
-                let src_dy = dy / clamped_distortion;
+                let fx = center_x + dx / clamped_distortion;
+                let fy = center_y + dy / clamped_distortion;
 
-                let src_x = (center_x + src_dx) as i32;
-                let src_y = (center_y + src_dy) as i32;
+                // `fx as i32 >= 0 && < width` is equivalent to `-1 < fx < width`
+                // (truncation toward zero; NaN casts to 0 so it passes both
+                // forms). One float compare pair replaces the saturating casts.
+                let in_bounds = if float_bounds_exact {
+                    !(fx <= -1.0) && !(fx >= wf) && !(fy <= -1.0) && !(fy >= hf)
+                } else {
+                    let (sx, sy) = (fx as i32, fy as i32);
+                    sx >= 0 && sx < width as i32 && sy >= 0 && sy < height as i32
+                };
 
-                if src_x >= 0 && src_x < width as i32 && src_y >= 0 && src_y < height as i32 {
-                    let src_idx = (src_y as usize) * width + (src_x as usize);
-                    *pixel = src_pixels_slice[src_idx];
+                *pixel = if in_bounds {
+                    src_pixels_slice[(fy as u32 as usize) * width + (fx as u32 as usize)]
                 } else {
                     // Out of bounds space is black
-                    *pixel = 0xFF00_0000;
-                }
+                    0xFF00_0000
+                };
             }
         });
     });
@@ -124,6 +137,44 @@ mod tests {
         // Should do absolutely nothing
         for &pixel in fb.as_slice() {
             assert_eq!(pixel, 0xFF_FF0000);
+        }
+    }
+
+    #[test]
+    fn matches_cast_based_reference() {
+        let (w, h) = (37usize, 23usize);
+        for &(cx, cy, mass) in &[
+            (18.0f32, 11.0f32, 5.0f32),
+            (-10.0, 30.0, 8.0),
+            (3.5, 2.5, 20.0),
+            (100.0, -50.0, 3.0),
+        ] {
+            let mut fb = Framebuffer::new(w as u32, h as u32).unwrap();
+            for (i, p) in fb.as_mut_slice().iter_mut().enumerate() {
+                *p = 0xFF00_0000 | (i as u32).wrapping_mul(2_654_435_761) >> 8;
+            }
+            let src = fb.as_slice().to_vec();
+            apply_black_hole(&mut fb, cx, cy, mass);
+            for y in 0..h {
+                for x in 0..w {
+                    let dx = x as f32 - cx;
+                    let dy = y as f32 - cy;
+                    let d2 = dx * dx + dy * dy;
+                    let expected = if d2 <= mass * mass {
+                        0xFF00_0000
+                    } else {
+                        let k = (1.0 - mass / d2.sqrt()).max(0.01);
+                        let sx = (cx + dx / k) as i32;
+                        let sy = (cy + dy / k) as i32;
+                        if sx >= 0 && sx < w as i32 && sy >= 0 && sy < h as i32 {
+                            src[sy as usize * w + sx as usize]
+                        } else {
+                            0xFF00_0000
+                        }
+                    };
+                    assert_eq!(fb.as_slice()[y * w + x], expected, "({x},{y})");
+                }
+            }
         }
     }
 }
