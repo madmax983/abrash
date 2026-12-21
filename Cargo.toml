@@ -1053,3 +1053,8 @@ required-features = ["nova"]
 name = "bolt_color_blindness_profile"
 path = "examples/bolt_color_blindness_profile.rs"
 required-features = ["nova"]
+
+[[example]]
+name = "bolt_anaglyph_profile"
+path = "examples/bolt_anaglyph_profile.rs"
+required-features = ["nova"]
