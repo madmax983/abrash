@@ -103,32 +103,44 @@ pub fn apply_glitch(fb: &mut Framebuffer, intensity: f32, time: f32) {
             let b_shift = (prng.next_u32() % (channel_shift_max.max(1) as u32 * 2 + 1)) as i32
                 - channel_shift_max;
 
-            for (x, pixel) in row.iter_mut().enumerate() {
-                // Base x coordinate after the entire row is shifted
-                let base_x = x as i32 - row_shift;
+            let src_row = &src_slice[y * width..(y + 1) * width];
+            let w = width as i32;
+            // Sample offsets per channel: source x = dest x - k, clamped to the row.
+            let kr = row_shift + r_shift;
+            let kg = row_shift + g_shift;
+            let kb = row_shift + b_shift;
 
-                // Sample each channel independently
-                let sample_r =
-                    get_channel_safe(src_slice, width, height, base_x - r_shift, y as i32, 16);
-                let sample_g =
-                    get_channel_safe(src_slice, width, height, base_x - g_shift, y as i32, 8);
-                let sample_b =
-                    get_channel_safe(src_slice, width, height, base_x - b_shift, y as i32, 0);
+            // Dest x range where all three sources are in-bounds (no clamping needed).
+            let lo = kr.max(kg).max(kb).clamp(0, w) as usize;
+            let hi = (kr.min(kg).min(kb) + w).clamp(lo as i32, w) as usize;
 
-                // Reconstruct the ARGB pixel
-                *pixel = 0xFF00_0000 | (sample_r << 16) | (sample_g << 8) | sample_b;
+            let clamped = |x: usize| -> u32 {
+                let xi = x as i32;
+                let r = (src_row[(xi - kr).clamp(0, w - 1) as usize] >> 16) & 0xFF;
+                let g = (src_row[(xi - kg).clamp(0, w - 1) as usize] >> 8) & 0xFF;
+                let b = src_row[(xi - kb).clamp(0, w - 1) as usize] & 0xFF;
+                0xFF00_0000 | (r << 16) | (g << 8) | b
+            };
+
+            for (x, pixel) in row[..lo].iter_mut().enumerate() {
+                *pixel = clamped(x);
+            }
+
+            if lo < hi {
+                // In-bounds: slice each channel's source window so indexing is check-free.
+                let sr = &src_row[(lo as i32 - kr) as usize..][..hi - lo];
+                let sg = &src_row[(lo as i32 - kg) as usize..][..hi - lo];
+                let sb = &src_row[(lo as i32 - kb) as usize..][..hi - lo];
+                for (((pixel, &pr), &pg), &pb) in row[lo..hi].iter_mut().zip(sr).zip(sg).zip(sb) {
+                    *pixel = 0xFF00_0000 | (pr & 0x00FF_0000) | (pg & 0x0000_FF00) | (pb & 0xFF);
+                }
+            }
+
+            for (i, pixel) in row[hi..].iter_mut().enumerate() {
+                *pixel = clamped(hi + i);
             }
         });
     });
-}
-
-/// Helper function to safely sample a specific color channel from the source buffer,
-/// clamping to the edges of the row if the shift goes out of bounds.
-#[inline(always)]
-fn get_channel_safe(src: &[u32], width: usize, _height: usize, x: i32, y: i32, shift: u8) -> u32 {
-    let clamped_x = x.max(0).min(width as i32 - 1) as usize;
-    let idx = y as usize * width + clamped_x;
-    (src[idx] >> shift) & 0xFF
 }
 
 #[cfg(test)]
