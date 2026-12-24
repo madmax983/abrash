@@ -870,36 +870,30 @@ fn apply_vignette_scalar(
 
     let scale = intensity * inv_max_dist_sq;
 
-    // ⚡ Bolt: Eliminate Manual Slice Bounds Checks in 2D Block Iteration
-    // Iterate over chunks instead of doing index calculations inside the hot loop.
+    // Per-column `dx² * scale`, computed with the identical f32 ops as before.
+    let dx_sq_scaled: Vec<f32> = (0..width)
+        .map(|x| {
+            let dx = x as f32 - center_x;
+            dx * dx * scale
+        })
+        .collect();
+
     for (y, row) in pixels.chunks_exact_mut(width).take(height).enumerate() {
         let dy = y as f32 - center_y;
-        let dy_sq_scaled = dy * dy * scale;
-        let row_base_factor = 1.0 - dy_sq_scaled;
+        let row_base_factor = 1.0 - dy * dy * scale;
 
-        for (x, p_ref) in row.iter_mut().enumerate() {
-            let dx = x as f32 - center_x;
-            let dx_sq_scaled = dx * dx * scale;
-
-            // Quadratic falloff
-            let factor = (row_base_factor - dx_sq_scaled).clamp(0.0, 1.0);
-
-            // Fixed point approximation to match SIMD precision (8.8 fixed point)
-            let factor_fixed = (factor * 256.0) as u32;
+        for (p_ref, &dxs) in row.iter_mut().zip(&dx_sq_scaled) {
+            // Quadratic falloff, 8.8 fixed point (matches SIMD precision).
+            let factor_fixed = ((row_base_factor - dxs).clamp(0.0, 1.0) * 256.0) as u32;
 
             let p = *p_ref;
+            // R and B share one multiply: each lane product is <= 255 * 256,
+            // so it fits in 16 bits and lanes cannot interact. The mask after
+            // the shift keeps the per-lane truncating `>> 8`.
+            let rb = ((p & 0x00FF_00FF) * factor_fixed >> 8) & 0x00FF_00FF;
+            let g = (((p >> 8) & 0xFF) * factor_fixed >> 8) << 8;
 
-            let a = p & 0xFF00_0000;
-            let r = (p >> 16) & 0xFF;
-            let g = (p >> 8) & 0xFF;
-            let b = p & 0xFF;
-
-            // Note: This truncating division matches SIMD _mm256_mullo_epi16 followed by _mm256_srli_epi16
-            let new_r = (r * factor_fixed) >> 8;
-            let new_g = (g * factor_fixed) >> 8;
-            let new_b = (b * factor_fixed) >> 8;
-
-            *p_ref = a | (new_r << 16) | (new_g << 8) | new_b;
+            *p_ref = (p & 0xFF00_0000) | rb | g;
         }
     }
 }
