@@ -1057,3 +1057,7 @@ required-features = ["nova"]
 [[example]]
 name = "bolt_vignette_profile"
 path = "examples/bolt_vignette_profile.rs"
+
+[[example]]
+name = "bolt_sobel_profile"
+path = "examples/bolt_sobel_profile.rs"
