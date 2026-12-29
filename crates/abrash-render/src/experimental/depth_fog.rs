@@ -47,6 +47,13 @@ pub fn apply_depth_fog(fb: &mut Framebuffer, zb: &ZBuffer, config: &DepthFogConf
     }
 
     let fog_range = config.fog_end - config.fog_start;
+    // ⚡ Bolt: the fog colour is loop-invariant and every source channel is a byte,
+    // so decode both once through a 256-entry table built with the same
+    // `from_srgb_u8` (bit-identical) instead of per pixel.
+    let fog = Color::from_argb_u32(config.fog_color);
+    let decode: Vec<Color> = (0..=255u8)
+        .map(|v| Color::from_srgb_u8(v, v, v, v))
+        .collect();
     let fb_slice = fb.as_mut_slice();
     let zb_slice = zb.as_slice();
 
@@ -73,9 +80,14 @@ pub fn apply_depth_fog(fb: &mut Framebuffer, zb: &ZBuffer, config: &DepthFogConf
         let fog_factor = ((*depth - config.fog_start) / fog_range).clamp(0.0, 1.0);
 
         if fog_factor > 0.0 {
-            let c0 = Color::from_argb_u32(*pixel);
-            let c1 = Color::from_argb_u32(config.fog_color);
-            *pixel = c0.lerp(c1, fog_factor).to_argb_u32();
+            let p = *pixel;
+            let c0 = Color {
+                r: decode[((p >> 16) & 0xFF) as usize].r,
+                g: decode[((p >> 8) & 0xFF) as usize].g,
+                b: decode[(p & 0xFF) as usize].b,
+                a: decode[(p >> 24) as usize].a,
+            };
+            *pixel = c0.lerp(fog, fog_factor).to_argb_u32();
         }
     });
 }
@@ -122,5 +134,44 @@ mod tests {
 
         assert_eq!(fb.get_pixel(0, 1), Some(0xFF00_00FF)); // Fully Blue
         assert_eq!(fb.get_pixel(1, 1), Some(0xFF00_00FF)); // Fully Blue
+    }
+
+    #[test]
+    fn test_depth_fog_matches_per_pixel_reference() {
+        let (w, h) = (37, 11);
+        let mut fb = Framebuffer::new(w, h).unwrap();
+        let mut zb = ZBuffer::new(w, h).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let p = 0x1000_0001u32
+                    .wrapping_mul(x * 7 + y * 131 + 1)
+                    .wrapping_add(x * 0x0101_0203 + y);
+                fb.set_pixel(x as i32, y as i32, p);
+                if (x + y) % 5 != 0 {
+                    zb.test_and_set(x as i32, y as i32, (x * 3 + y) as f32 * 0.3);
+                }
+            }
+        }
+        let config = DepthFogConfig {
+            fog_color: 0x80_1A_7F_FE,
+            fog_start: 4.0,
+            fog_end: 30.0,
+        };
+        let mut expected = fb.as_slice().to_vec();
+        for (p, d) in expected.iter_mut().zip(zb.as_slice()) {
+            if d.is_infinite() {
+                *p = config.fog_color;
+            } else if *d > config.fog_start {
+                let t =
+                    ((*d - config.fog_start) / (config.fog_end - config.fog_start)).clamp(0.0, 1.0);
+                if t > 0.0 {
+                    *p = Color::from_argb_u32(*p)
+                        .lerp(Color::from_argb_u32(config.fog_color), t)
+                        .to_argb_u32();
+                }
+            }
+        }
+        apply_depth_fog(&mut fb, &zb, &config);
+        assert_eq!(fb.as_slice(), expected.as_slice());
     }
 }
